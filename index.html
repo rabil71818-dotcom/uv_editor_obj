@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OBJ UV Editor</title>
+<style>
+:root{color-scheme:dark;--bg:#15171b;--panel:#20242b;--line:#353b45;--accent:#65b7ff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#eef2f7;font:14px system-ui,Arial}
+header{padding:12px 14px;border-bottom:1px solid var(--line);display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+h1{font-size:17px;margin:0 12px 0 0}.toolbar{display:flex;gap:8px;flex-wrap:wrap}
+button,.filebtn{background:#303844;color:#fff;border:1px solid #485363;border-radius:7px;padding:8px 11px;font:inherit;cursor:pointer}
+button:hover,.filebtn:hover{background:#3a4655}input[type=file]{display:none}
+main{display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:10px;height:calc(100vh - 112px);min-height:400px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:9px;overflow:hidden;display:flex;flex-direction:column;min-width:0}
+.panel h2{font-size:13px;font-weight:600;margin:0;padding:10px 12px;border-bottom:1px solid var(--line)}
+#viewer{width:100%;height:100%;display:block;touch-action:none}
+.uvwrap{position:relative;flex:1;min-height:0;padding:10px;display:grid;place-items:center}
+#uv{width:min(100%,650px);height:auto;max-height:100%;aspect-ratio:1;background:#f3f3f3;touch-action:none;border-radius:4px}
+#status{padding:8px 12px;color:#b8c2cf;font-size:12px;border-top:1px solid var(--line)}
+.hint{color:#aeb8c5;font-size:12px;padding:8px 12px;line-height:1.45}
+@media(max-width:700px){main{grid-template-columns:1fr;grid-template-rows:1fr 1fr;height:auto;min-height:calc(100vh - 112px)}.panel{min-height:300px}body{overflow:auto}}
+</style>
+</head>
+<body>
+<header>
+  <h1>OBJ UV Editor</h1>
+  <div class="toolbar">
+    <label class="filebtn">Buka OBJ<input id="objFile" type="file" accept=".obj"></label>
+    <label class="filebtn">Buka tekstur<input id="texFile" type="file" accept="image/*"></label>
+    <button id="reset">Reset UV</button>
+    <button id="export">Ekspor OBJ</button>
+  </div>
+</header>
+<main>
+  <section class="panel">
+    <h2>3D VIEW</h2>
+    <canvas id="viewer"></canvas>
+    <div class="hint">Geser untuk memutar model • Cubit untuk zoom (layar sentuh) • Scroll untuk zoom (mouse)</div>
+  </section>
+  <section class="panel">
+    <h2>UV MAP — sentuh titik UV lalu geser untuk mengedit</h2>
+    <div class="uvwrap"><canvas id="uv" width="1024" height="1024"></canvas></div>
+    <div id="status">Belum ada model. Pilih file OBJ untuk mulai.</div>
+  </section>
+</main>
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
+import { OBJExporter } from 'three/addons/exporters/OBJExporter.js';
+
+const viewer=document.querySelector('#viewer'), uvCanvas=document.querySelector('#uv');
+const uvCtx=uvCanvas.getContext('2d'), status=document.querySelector('#status');
+const scene=new THREE.Scene(); scene.background=new THREE.Color(0x252a32);
+const camera=new THREE.PerspectiveCamera(45,1,.01,10000); camera.position.set(3,2.2,3);
+const renderer=new THREE.WebGLRenderer({canvas:viewer,antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+const controls=new OrbitControls(camera,renderer.domElement); controls.enableDamping=true;
+scene.add(new THREE.HemisphereLight(0xffffff,0x687080,2));
+const light=new THREE.DirectionalLight(0xffffff,2); light.position.set(4,6,5);scene.add(light);
+const grid=new THREE.GridHelper(10,20,0x566170,0x3a414b);scene.add(grid);
+let model=null, uvAttrs=[], initialUV=[], texture=null, dragging=null, activeAttr=null;
+const material=new THREE.MeshStandardMaterial({color:0xd7dce4,roughness:.8,side:THREE.DoubleSide});
+function resize(){
+ const w=viewer.clientWidth,h=viewer.clientHeight;if(!w||!h)return;
+ renderer.setSize(w,h,false);camera.aspect=w/h;camera.updateProjectionMatrix();
+}
+new ResizeObserver(resize).observe(viewer);
+function frame(){
+ requestAnimationFrame(frame);controls.update();renderer.render(scene,camera);
+} frame();
+function disposeModel(){
+ if(!model)return;scene.remove(model);
+ model.traverse(o=>{if(o.isMesh){o.geometry.dispose();if(Array.isArray(o.material))o.material.forEach(m=>m.dispose());else o.material.dispose();}});
+ model=null;uvAttrs=[];initialUV=[];
+}
+function fitModel(obj){
+ const box=new THREE.Box3().setFromObject(obj),size=box.getSize(new THREE.Vector3()),center=box.getCenter(new THREE.Vector3());
+ obj.position.sub(center);
+ const max=Math.max(size.x,size.y,size.z)||1;
+ camera.position.set(max*1.8,max*1.25,max*1.8);controls.target.set(0,0,0);controls.update();
+}
+function loadOBJ(text){
+ disposeModel();
+ const obj=new OBJLoader().parse(text);
+ obj.traverse(o=>{
+  if(!o.isMesh)return;
+  o.material=material.clone();
+  const attr=o.geometry.getAttribute('uv');
+  if(attr){uvAttrs.push(attr);initialUV.push(new Float32Array(attr.array));}
+ });
+ model=obj;scene.add(model);fitModel(model);drawUV();
+ const hasUV=uvAttrs.length>0;
+ status.textContent=hasUV?'Model dimuat. Seret titik UV untuk mengubah pemetaan.':'Model dimuat, tetapi file OBJ ini tidak memiliki data UV.';
+}
+document.querySelector('#objFile').addEventListener('change',async e=>{
+ const f=e.target.files[0];if(!f)return;
+ try{loadOBJ(await f.text());}catch(err){status.textContent='Gagal membaca OBJ: '+err.message;}
+});
+document.querySelector('#texFile').addEventListener('change',e=>{
+ const f=e.target.files[0];if(!f)return;
+ const url=URL.createObjectURL(f),img=new Image();
+ img.onload=()=>{texture=new THREE.Texture(img);texture.colorSpace=THREE.SRGBColorSpace;texture.needsUpdate=true;
+  model?.traverse(o=>{if(o.isMesh){o.material.map=texture;o.material.color.set(0xffffff);o.material.needsUpdate=true;}});drawUV();URL.revokeObjectURL(url);};
+ img.src=url;
+});
+function drawUV(){
+ const w=uvCanvas.width,h=uvCanvas.height;uvCtx.clearRect(0,0,w,h);
+ if(texture?.image){uvCtx.save();uvCtx.translate(0,h);uvCtx.scale(1,-1);uvCtx.drawImage(texture.image,0,0,w,h);uvCtx.restore();}
+ else{uvCtx.fillStyle='#f2f2f2';uvCtx.fillRect(0,0,w,h);}
+ uvCtx.strokeStyle='#d3d3d3';uvCtx.lineWidth=1;
+ for(let i=0;i<=10;i++){let p=i*w/10;uvCtx.beginPath();uvCtx.moveTo(p,0);uvCtx.lineTo(p,h);uvCtx.stroke();uvCtx.beginPath();uvCtx.moveTo(0,p);uvCtx.lineTo(w,p);uvCtx.stroke();}
+ uvCtx.strokeStyle='#252525';uvCtx.lineWidth=2;
+ for(const attr of uvAttrs){
+  const a=attr.array;
+  for(let i=0;i+2<a.length;i+=6){
+   const pts=[];for(let j=0;j<6;j+=2)pts.push([a[i+j]*w,(1-a[i+j+1])*h]);
+   uvCtx.beginPath();uvCtx.moveTo(...pts[0]);uvCtx.lineTo(...pts[1]);uvCtx.lineTo(...pts[2]);uvCtx.closePath();uvCtx.stroke();
+  }
+ }
+ // Draw UV points
+ uvCtx.fillStyle='#e34b4b';
+ for(const attr of uvAttrs){const a=attr.array;for(let i=0;i<a.length;i+=2){uvCtx.beginPath();uvCtx.arc(a[i]*w,(1-a[i+1])*h,5,0,Math.PI*2);uvCtx.fill();}}
+}
+function canvasPoint(e){const r=uvCanvas.getBoundingClientRect();return {x:(e.clientX-r.left)/r.width*uvCanvas.width,y:(e.clientY-r.top)/r.height*uvCanvas.height};}
+uvCanvas.addEventListener('pointerdown',e=>{
+ const p=canvasPoint(e);let best=null,dist=18;
+ for(const attr of uvAttrs){const a=attr.array;for(let i=0;i<a.length;i+=2){const d=Math.hypot(a[i]*1024-(p.x), (1-a[i+1])*1024-p.y);if(d<dist){dist=d;best={attr,index:i};}}}
+ if(best){dragging=best;uvCanvas.setPointerCapture(e.pointerId);}
+});
+uvCanvas.addEventListener('pointermove',e=>{
+ if(!dragging)return;const p=canvasPoint(e),a=dragging.attr.array;
+ a[dragging.index]=THREE.MathUtils.clamp(p.x/1024,0,1);
+ a[dragging.index+1]=THREE.MathUtils.clamp(1-p.y/1024,0,1);
+ dragging.attr.needsUpdate=true;drawUV();
+});
+uvCanvas.addEventListener('pointerup',()=>dragging=null);
+uvCanvas.addEventListener('pointercancel',()=>dragging=null);
+document.querySelector('#reset').addEventListener('click',()=>{
+ uvAttrs.forEach((a,i)=>{a.array.set(initialUV[i]);a.needsUpdate=true;});drawUV();
+ status.textContent='UV dikembalikan ke posisi awal.';
+});
+document.querySelector('#export').addEventListener('click',()=>{
+ if(!model){status.textContent='Buka model OBJ terlebih dahulu.';return;}
+ const data=new OBJExporter().parse(model);
+ const blob=new Blob([data],{type:'text/plain'}),url=URL.createObjectURL(blob),a=document.createElement('a');
+ a.href=url;a.download='hasil-uv.obj';a.click();URL.revokeObjectURL(url);
+ status.textContent='File OBJ hasil edit sedang diunduh. Jika memakai tekstur, simpan teksturnya secara terpisah.';
+});
+</script>
+</body>
+</html>
